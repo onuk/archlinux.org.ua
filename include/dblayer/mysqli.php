@@ -32,6 +32,9 @@ class DBLayer
 	{
 		$this->prefix = $db_prefix;
 
+		// PHP 8.1+ throws exceptions on MySQL errors by default, but the forum checks return values instead
+		mysqli_report(MYSQLI_REPORT_OFF);
+
 		// Was a custom port supplied with $db_host?
 		if (strpos($db_host, ':') !== false)
 			list($db_host, $db_port) = explode(':', $db_host);
@@ -50,8 +53,6 @@ class DBLayer
 		// Setup the client-server character set (UTF-8)
 		if (!defined('FORUM_NO_SET_NAMES'))
 			$this->set_names('utf8');
-
-		return $this->link_id;
 	}
 	
 	
@@ -110,7 +111,8 @@ class DBLayer
 				return false;
 
 			$cur_row = @mysqli_fetch_row($query_id);
-			if ($cur_row === false)
+			// mysqli_fetch_row() returns null when there are no more rows
+			if (!$cur_row)
 				return false;
 
 			return $cur_row[$col];
@@ -164,6 +166,10 @@ class DBLayer
 
 	function free_result($query_id = false)
 	{
+		// PHP 8 throws an Error if close() frees an already freed result, so forget it here
+		if ($query_id === $this->query_result)
+			$this->query_result = null;
+
 		return ($query_id) ? @mysqli_free_result($query_id) : false;
 	}
 
