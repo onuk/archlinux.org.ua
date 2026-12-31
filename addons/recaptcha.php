@@ -88,45 +88,54 @@ class addon_recaptcha extends flux_addon
 	{
 		global $pun_config;
 
-		if (empty($_POST['g-recaptcha-response'])) return false;
+		if (empty($_POST['g-recaptcha-response']) || !is_string($_POST['g-recaptcha-response'])) return false;
 
-		$secret = $pun_config['recaptcha_secret_key'];
-		$response = $_POST['g-recaptcha-response'];
-		$ip = get_remote_address();
+		// Encoded, so that the visitor's value can't add or replace parameters of the request
+		$response = $this->send_request('https://www.google.com/recaptcha/api/siteverify', http_build_query(array(
+			'secret'	=> $pun_config['recaptcha_secret_key'],
+			'response'	=> $_POST['g-recaptcha-response'],
+			'remoteip'	=> get_remote_address(),
+		), '', '&'));
 
-		$query = "secret=$secret&response=$response&remoteip=$ip";
-		$url = "https://www.google.com/recaptcha/api/siteverify?$query";
+		$result = json_decode((string) $response, true);
 
-		$response = $this->send_request($url);
-
-		return strpos($response, '"success": true') !== false;
+		return is_array($result) && isset($result['success']) && $result['success'] === true;
 	}
 
-	function send_request($url)
+	function send_request($url, $data)
 	{
-		if (function_exists('curl_version'))
-			return $this->send_curl_request($url);
+		if (function_exists('curl_init'))
+			return $this->send_curl_request($url, $data);
 		else
-			return $this->get_remote_file($url);
+			return $this->get_remote_file($url, $data);
 	}
 
-	function send_curl_request($url)
+	function send_curl_request($url, $data)
 	{
-		$ch = curl_init();
-		curl_setopt($ch, CURLOPT_URL, $url);
+		$ch = curl_init($url);
+		curl_setopt($ch, CURLOPT_POST, true);
+		curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
 		curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-		curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+		curl_setopt($ch, CURLOPT_TIMEOUT, 10);
 		$response = curl_exec($ch);
-		curl_close($ch);
+
+		if ($response === false)
+			error_log('reCAPTCHA request failed: '.curl_error($ch));
 
 		return $response;
 	}
 
-	function get_remote_file($url)
+	function get_remote_file($url, $data)
 	{
 		global $lang_recaptcha;
 
-		$response = file_get_contents($url);
+		$response = file_get_contents($url, false, stream_context_create(array('http' => array(
+			'method'	=> 'POST',
+			'header'	=> 'Content-Type: application/x-www-form-urlencoded',
+			'content'	=> $data,
+			'timeout'	=> 10,
+		))));
 
 		if ($response === false)
 			throw new Exception($lang_recaptcha['API error']);
