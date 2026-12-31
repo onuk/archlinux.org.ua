@@ -9,13 +9,13 @@ class addon_funnyquestion extends flux_addon
 
     public function __construct()
     {
-        global $funnyquestion_disabled, $funnyquestion_hash, $funny_questions, $funnyquestion_timeout, $funnyquestion_remember, $funnyquestion_wait, $pun_user, $lang_funnyquestion;
+        global $funnyquestion_disabled, $funnyquestion_hash, $funny_questions, $funnyquestion_timeout, $funnyquestion_remember, $funnyquestion_wait, $pun_user, $lang_funnyquestion, $cookie_seed;
 
         !isset($funnyquestion_disabled) && $funnyquestion_disabled = false;
-        !isset($funnyquestion_hash) && $funnyquestion_hash = dirname(__FILE__);
-        !isset($funny_questions) && $funny_questions = array(
-            'Яка кількість обласних центрів в Україні?' => '24'
-        );
+        // The secret must not be guessable, otherwise bots can sign their own questions and cookies
+        empty($funnyquestion_hash) && $funnyquestion_hash = $cookie_seed . '_funnyquestion';
+        // Without questions in config.php a new one is generated for every form
+        !isset($funny_questions) && $funny_questions = array();
         !isset($funnyquestion_timeout) && $funnyquestion_timeout = 3600;
         !isset($funnyquestion_remember) && $funnyquestion_remember = 3600 * 24;
         !isset($funnyquestion_wait) && $funnyquestion_wait = 2;
@@ -32,22 +32,54 @@ class addon_funnyquestion extends flux_addon
      */
     public function register($manager)
     {
-        $manager->bind('register_before_submit', array($this, 'print_funnyquestion'));
+        $manager->bind('register_before_submit', array($this, 'print_funnyquestion_register'));
+        $manager->bind('register_before_submit', array($this, 'print_trap'));
+        $manager->bind('register_before_validation', array($this, 'set_error_on_trap'));
         $manager->bind('quickpost_before_submit', array($this, 'print_funnyquestion'));
         $manager->bind('post_before_submit', array($this, 'print_funnyquestion'));
-        $manager->bind('register_before_validation', array($this, 'set_error_on_check_funnyquestion'));
+        $manager->bind('register_before_validation', array($this, 'set_error_on_check_funnyquestion_register'));
         $manager->bind('post_before_validation', array($this, 'set_error_on_check_funnyquestion'));
     }
 
     public function print_funnyquestion()
     {
-        echo $this->get_funnyquestion();
+        echo $this->get_funnyquestion(true);
     }
 
     public function set_error_on_check_funnyquestion()
     {
         global $errors, $lang_funnyquestion;
-        $this->check_funnyquestion() || $errors[] = $lang_funnyquestion['wrong-answer'];
+        $this->check_funnyquestion(true) || $errors[] = $lang_funnyquestion['wrong-answer'];
+    }
+
+    // Every registration needs its own answer, an earlier one is not remembered
+
+    public function print_funnyquestion_register()
+    {
+        echo $this->get_funnyquestion(false);
+    }
+
+    public function set_error_on_check_funnyquestion_register()
+    {
+        global $errors, $lang_funnyquestion;
+        $this->check_funnyquestion(false) || $errors[] = $lang_funnyquestion['wrong-answer'];
+    }
+
+    // People don't see this field, bots that fill in every field do
+
+    public function print_trap()
+    {
+        global $lang_funnyquestion;
+
+        echo '<div style="position: absolute; left: -9999px" aria-hidden="true">
+			<label>' . $lang_funnyquestion['trap-label'] . ' <input type="text" name="contact_page" value="" tabindex="-1" autocomplete="off" /></label>
+		</div>';
+    }
+
+    public function set_error_on_trap()
+    {
+        global $errors, $lang_funnyquestion;
+        empty($_POST['contact_page']) || $errors[] = $lang_funnyquestion['trap-error'];
     }
 
     /**
@@ -56,16 +88,52 @@ class addon_funnyquestion extends flux_addon
      */
     private function normalize_funnyanswer($answer)
     {
-        return preg_replace('/[^a-z0-9]/', '', strtolower($answer));
+        return preg_replace('/[^\p{L}\p{N}]/u', '', mb_strtolower($answer, 'UTF-8'));
+    }
+
+    /**
+     * @param string $purpose
+     * @param string $time
+     * @param string $answer
+     * @return string
+     */
+    private function sign($purpose, $time, $answer = '')
+    {
+        global $funnyquestion_hash;
+
+        return hash_hmac('sha256', $purpose . '|' . $time . '|' . get_remote_address() . '|' . $answer, $funnyquestion_hash);
+    }
+
+    /**
+     * @return array the question as HTML and the list of accepted answers
+     */
+    private function pick_question()
+    {
+        global $funny_questions, $lang_funnyquestion;
+
+        if (!empty($funny_questions)) {
+            $question = array_rand($funny_questions);
+
+            return array($question, (array) $funny_questions[$question]);
+        }
+
+        $alphabet = 'abcdefghijklmnopqrstuvwxyz';
+        $word = '';
+        for ($i = 0; $i < 6; $i++) {
+            $word .= $alphabet[random_int(0, 25)];
+        }
+        $command = 'echo "' . $word . '" | tr "' . strrev($alphabet) . '" "' . $alphabet . '"';
+
+        return array($lang_funnyquestion['command-question'] . ' <code>' . pun_htmlspecialchars($command) . '</code>',
+            array(strtr($word, strrev($alphabet), $alphabet)));
     }
 
     private function set_funnycookie()
     {
-        global $funnyquestion_hash, $funnyquestion_remember;
+        global $funnyquestion_remember;
 
         $time = time();
-        forum_setcookie('funnyquestion_hash', sha1($time . get_remote_address() . $funnyquestion_hash),
-            $time + $funnyquestion_remember);
+        forum_setcookie('funnyquestion_hash', $this->sign('cookie', $time), $time + $funnyquestion_remember);
         forum_setcookie('funnyquestion_time', $time, $time + $funnyquestion_remember);
     }
 
@@ -74,38 +142,57 @@ class addon_funnyquestion extends flux_addon
      */
     private function has_funnycookie()
     {
-        global $funnyquestion_hash, $funnyquestion_remember;
+        global $funnyquestion_remember;
 
-        return (!empty($_COOKIE['funnyquestion_hash']) && !empty($_COOKIE['funnyquestion_time'])
-            && time() - $funnyquestion_remember <= $_COOKIE['funnyquestion_time']
-            && sha1($_COOKIE['funnyquestion_time'] . get_remote_address() . $funnyquestion_hash) == $_COOKIE['funnyquestion_hash']);
+        $time = isset($_COOKIE['funnyquestion_time']) ? $_COOKIE['funnyquestion_time'] : '';
+        $hash = isset($_COOKIE['funnyquestion_hash']) ? $_COOKIE['funnyquestion_hash'] : '';
+
+        return is_string($time) && is_string($hash) && ctype_digit($time)
+            && time() - $funnyquestion_remember <= (int) $time
+            && hash_equals($this->sign('cookie', $time), $hash);
     }
 
     /**
+     * @param bool $remember
+     * @return bool
+     */
+    private function is_skipped($remember)
+    {
+        global $funnyquestion_disabled, $pun_user;
+
+        return $funnyquestion_disabled || !$pun_user['is_guest'] || ($remember && $this->has_funnycookie());
+    }
+
+    /**
+     * @param bool $remember
      * @return string
      */
-    private function get_funnyquestion()
+    private function get_funnyquestion($remember)
     {
-        global $funnyquestion_disabled, $funnyquestion_hash, $funny_questions, $lang_funnyquestion, $lang_common, $pun_user;
+        global $lang_funnyquestion, $lang_common;
 
-        if ($funnyquestion_disabled || !$pun_user['is_guest'] || $this->has_funnycookie()) {
+        if ($this->is_skipped($remember)) {
             return '';
         }
 
         $time = time();
-        $question = array_rand($funny_questions);
-        # make sure the user is not able to tell us the question to answer
-        $hash = sha1($time . $question . $funnyquestion_hash);
+        list($question, $answers) = $this->pick_question();
+
+        // Only the signatures of the accepted answers are sent, so the form reveals neither the answer nor a way to change it
+        $hashes = array();
+        foreach ($answers as $answer) {
+            $hashes[] = $this->sign('answer', $time, $this->normalize_funnyanswer($answer));
+        }
 
         return '<div class="inform">
 			<fieldset>
 				<legend>' . $lang_funnyquestion['question-label'] . '</legend>
 				<div class="infldset">
 					<input type="hidden" name="funnyquestion_time" value="' . $time . '" />
-					<input type="hidden" name="funnyquestion_hash" value="' . $hash . '" />
+					<input type="hidden" name="funnyquestion_hash" value="' . implode(',', $hashes) . '" />
 					<label class="required">
-						<strong>' . $question . '<span>' . $lang_common['Required'] . '</span></strong><br />
-						<input type="text" name="funny_answer" value="" size="50" /><br />
+						<strong>' . $question . ' <span>' . $lang_common['Required'] . '</span></strong><br />
+						<input type="text" name="funny_answer" value="" size="50" autocomplete="off" /><br />
 					</label>
 				</div>
 			</fieldset>
@@ -113,45 +200,43 @@ class addon_funnyquestion extends flux_addon
     }
 
     /**
+     * @param bool $remember
      * @return bool
      */
-    private function check_funnyquestion()
+    private function check_funnyquestion($remember)
     {
-        global $funnyquestion_disabled, $funnyquestion_hash, $funnyquestion_timeout, $funnyquestion_wait, $funny_questions, $pun_user;
+        global $funnyquestion_timeout, $funnyquestion_wait;
 
-        if ($funnyquestion_disabled || !$pun_user['is_guest'] || $this->has_funnycookie()) {
+        if ($this->is_skipped($remember)) {
             return true;
         }
 
-        if (!empty($_POST['funnyquestion_time'])
-            && !empty($_POST['funnyquestion_hash'])
-            && !empty($_POST['funny_answer'])
-        ) {
-            $now = time();
-            $time = $_POST['funnyquestion_time'];
-            $hash = $_POST['funnyquestion_hash'];
-            $user_answer = $this->normalize_funnyanswer($_POST['funny_answer']);
-        } else {
-            return false;
-        }
-
-        if ($now - $time > $funnyquestion_timeout) {
-            return false;
-        } elseif ($now - $time < $funnyquestion_wait) {
-            return false;
-        }
-
-        foreach ($funny_questions as $question => $answers) {
-            if (!is_array($answers)) {
-                $answers = array($answers);
+        foreach (array('funnyquestion_time', 'funnyquestion_hash', 'funny_answer') as $field) {
+            if (empty($_POST[$field]) || !is_string($_POST[$field])) {
+                return false;
             }
-            foreach ($answers as $answer) {
-                if ($this->normalize_funnyanswer($answer) == $user_answer
-                    && $hash == sha1($time . $question . $funnyquestion_hash)
-                ) {
-                    $this->set_funnycookie();
-                    return true;
-                }
+        }
+
+        $time = $_POST['funnyquestion_time'];
+        if (!ctype_digit($time)) {
+            return false;
+        }
+
+        $age = time() - (int) $time;
+        if ($age > $funnyquestion_timeout || $age < $funnyquestion_wait) {
+            return false;
+        }
+
+        $answer = $this->normalize_funnyanswer($_POST['funny_answer']);
+        if ($answer === null || $answer === '') {
+            return false;
+        }
+
+        $expected = $this->sign('answer', $time, $answer);
+        foreach (explode(',', $_POST['funnyquestion_hash']) as $hash) {
+            if (hash_equals($expected, $hash)) {
+                $remember && $this->set_funnycookie();
+                return true;
             }
         }
 
